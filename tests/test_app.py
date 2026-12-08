@@ -1,58 +1,102 @@
-"""Unit and Streamlit AppTest verification for Food Delivery Time Predictor."""
-
 from __future__ import annotations
 
+import math
 import sys
+import unittest
 from pathlib import Path
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-APP_DIR = Path(__file__).resolve().parent.parent
+APP_DIR = Path(__file__).resolve().parents[1]
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from model_utils import load_dataset, predict_delivery_time, train_and_evaluate  # noqa: E402
+from model_utils import (  # noqa: E402
+    compute_factor_contributions,
+    load_or_train_model_bundle,
+    predict_batch,
+    predict_delivery_time,
+)
 
 
-def test_model_utils_metrics_and_breakdown() -> None:
-    df = load_dataset()
-    cleaned = train_and_evaluate(df, clean_outliers=True)
-    full = train_and_evaluate(df, clean_outliers=False)
+class ModelUtilsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bundle = load_or_train_model_bundle()
 
-    assert cleaned.r2 > 0.88
-    assert cleaned.cv_r2 > 0.88
-    assert cleaned.n_outliers_removed == 30
-    assert full.r2 > 0.79
-    assert full.n_outliers_removed == 0
+    def test_notebook_metrics_match(self) -> None:
+        self.assertAlmostEqual(self.bundle.metrics["mae"], 6.808750899470876, places=6)
+        self.assertAlmostEqual(self.bundle.metrics["rmse"], 10.491464813535078, places=6)
+        self.assertAlmostEqual(self.bundle.metrics["r2"], 0.7582250865576086, places=6)
 
-    pred, breakdown = predict_delivery_time(
-        cleaned,
-        distance_km=10.0,
-        preparation_time_min=15,
-        courier_experience_yrs=4.0,
-        weather="Rainy",
-        traffic_level="High",
-    )
-    assert pred > 0
-    assert abs(breakdown["Minutes"].sum() - pred) < 0.05
+    def test_contributions_sum_to_prediction_delta(self) -> None:
+        pred, input_df = predict_delivery_time(
+            bundle=self.bundle,
+            distance_km=10.5,
+            weather="Rainy",
+            traffic_level="High",
+            time_of_day="Evening",
+            vehicle_type="Bike",
+            preparation_time_min=18,
+            courier_experience_yrs=3.0,
+        )
+        contrib_df = compute_factor_contributions(self.bundle, input_df)
+        reconstructed = self.bundle.baseline_minutes + float(contrib_df["Impact (min)"].sum())
+        self.assertTrue(math.isclose(pred, reconstructed, rel_tol=1e-9, abs_tol=1e-9))
+
+    def test_predict_batch_valid_and_missing_cols(self) -> None:
+        sample = pd.DataFrame(
+            [
+                {
+                    "Distance_km": 5.0,
+                    "Weather": "Clear",
+                    "Traffic_Level": "Low",
+                    "Time_of_Day": "Morning",
+                    "Vehicle_Type": "Scooter",
+                    "Preparation_Time_min": 10,
+                    "Courier_Experience_yrs": 5.0,
+                }
+            ]
+        )
+        out = predict_batch(self.bundle, sample)
+        self.assertIn("Predicted_Delivery_Time_min", out.columns)
+        self.assertEqual(len(out), 1)
+        self.assertGreater(float(out.loc[0, "Predicted_Delivery_Time_min"]), 0.0)
+
+        with self.assertRaises(ValueError):
+            predict_batch(self.bundle, sample.drop(columns=["Weather"]))
 
 
-def test_app_initial_render_and_interactions() -> None:
-    at = AppTest.from_file(str(APP_DIR / "app.py"), default_timeout=15).run()
-    assert not at.exception
-    assert at.title[0].value == "Food delivery time predictor"
-    assert len(at.metric) == 4  # Predicted total + 3 breakdown cards
+class StreamlitAppTests(unittest.TestCase):
+    def test_initial_render_and_custom_interaction(self) -> None:
+        at = AppTest.from_file(str(APP_DIR / "app.py"), default_timeout=15).run()
+        self.assertFalse(at.exception, msg=f"Exceptions: {at.exception}")
+        self.assertTrue(len(at.metric) >= 5)
 
-    initial_pred = at.metric[0].value
+        initial_eta = at.metric[4].value
+        at.slider(key="distance_km").set_value(18.0).run()
+        self.assertFalse(at.exception)
+        updated_eta = at.metric[4].value
+        self.assertNotEqual(initial_eta, updated_eta)
 
-    # Click a preset button ("Long snowy route")
-    long_btn = [b for b in at.button if b.label == "Long snowy route"][0]
-    long_btn.click().run()
-    assert not at.exception
-    assert at.metric[0].value != initial_pred
+    def test_sample_mode_and_views(self) -> None:
+        at = AppTest.from_file(str(APP_DIR / "app.py"), default_timeout=15).run()
+        at.sidebar.segmented_control(key="input_mode").set_value("sample").run()
+        self.assertFalse(at.exception)
+        at.sidebar.number_input(key="sample_idx").set_value(5).run()
+        self.assertFalse(at.exception)
+        at.button(key="copy_sample_btn").click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state["input_mode"], "custom")
 
-    # Switch training mode in sidebar to Full dataset
-    mode_ctrl = [s for s in at.sidebar.segmented_control if s.label == "Training mode"][0]
-    mode_ctrl.set_value("Full dataset").run()
-    assert not at.exception
-    assert "0.796" in at.sidebar.caption[0].value
+        at.segmented_control(key="active_view").set_value("insights").run()
+        self.assertFalse(at.exception)
+
+        at.segmented_control(key="active_view").set_value("batch").run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.dataframe[0].value), 1000)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
